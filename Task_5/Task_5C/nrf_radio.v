@@ -10,8 +10,10 @@ acknowledged). It listens on the address "LQARD", and sends to "LQBOT".
 
 While rst_n is high:
   - With listen high, the module sets up the radio to listen. Each packet that
-    arrives is put in rx_payload, and rx_valid goes high for one clock. The
-    radio acknowledges each packet by itself.
+    arrives is put in rx_payload, and 30 ms later rx_valid goes high for one
+    clock. The radio acknowledges each packet by itself. If an acknowledgement
+    gets lost, the other radio sends the packet again, up to 15 times. In these
+    30 ms the radio keeps listening, so that it can acknowledge those too.
   - A one-clock pulse on send sends tx_payload once. The module takes a copy
     of tx_payload at the pulse. When the send has finished, tx_done goes high
     for one clock. With it, tx_acked is 1 if the other radio acknowledged the
@@ -91,6 +93,7 @@ module nrf_radio (
     localparam [23:0] RX_SETTLE    = 24'd7_500;        // 150 us after CE high (needs 130 us)
     localparam [23:0] POLL_TIMEOUT = 24'd3_000_000;    //  60 ms (15 retries take ~27 ms)
     localparam [23:0] RETRY_CLKS   = 24'd5_000_000;    // 100 ms before a new setup try
+    localparam [23:0] ACK_CLKS     = 24'd1_500_000;    //  30 ms listening before rx_valid (15 retries take ~26 ms)
 
     // steps: setup, then the send steps or the listen steps
     localparam [4:0] P_CONFIG   = 5'd0,  P_EN_AA    = 5'd1,  P_EN_RXADDR = 5'd2,
@@ -105,7 +108,7 @@ module nrf_radio (
                      P_RX_POLL  = 5'd23, P_RX_READ  = 5'd24, P_RX_CLR    = 5'd25;
 
     localparam [2:0] S_IDLE = 3'd0, S_LOAD = 3'd1, S_BYTE = 3'd2, S_WAIT = 3'd3,
-                     S_GAP  = 3'd4, S_AFTER = 3'd5, S_DELAY = 3'd6;
+                     S_GAP  = 3'd4, S_AFTER = 3'd5, S_DELAY = 3'd6, S_REPORT = 3'd7;
 
     reg [2:0]   state;
     reg [4:0]   step;
@@ -365,10 +368,16 @@ module nrf_radio (
                             rx_payload <= {rx[1],  rx[2],  rx[3],  rx[4],  rx[5],  rx[6],
                                            rx[7],  rx[8],  rx[9],  rx[10], rx[11], rx[12],
                                            rx[13], rx[14], rx[15], rx[16]};
-                            rx_valid   <= 1'b1;
                         end
 
-                        P_RX_CLR: step <= P_RX_POLL;
+                        P_RX_CLR: begin
+                            // CE stays high: the radio still acknowledges the
+                            // packet if the other radio has to send it again
+                            step     <= P_RX_POLL;
+                            dly      <= ACK_CLKS;
+                            dly_next <= S_REPORT;
+                            state    <= S_DELAY;
+                        end
 
                         default: ;
                     endcase
@@ -379,6 +388,12 @@ module nrf_radio (
                     nrf_ce <= 1'b0;
                     step   <= P_POLL;
                     state  <= S_LOAD;
+                end
+
+                // report the packet in rx_payload, then look for the next one
+                S_REPORT: begin
+                    rx_valid <= 1'b1;
+                    state    <= S_LOAD;
                 end
 
                 default: state <= S_IDLE;
