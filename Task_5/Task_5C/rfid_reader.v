@@ -1,47 +1,7 @@
 /*
 eYRC26-27: Logic Quest
 Task 5C: RFID module, given by e-Yantra. Don't change this file.
-
-Reads 16 bytes from an RFID tag through the RC522 reader: pages 4 to 7 of an
-NTAG213 tag (on a MIFARE Classic card: block 4, with key A = FF FF FF FF FF FF).
-
-While rst_n is high, the module sets up the reader, then looks for a tag every
-100 ms. Each time it reads a tag, it pulses tag_valid high for one clock, with
-the 16 bytes in tag_data and the tag's serial number in tag_uid. A tag that
-stays at the reader is read again at every look. The first reading comes about
-0.2 s after rst_n goes high, because the reader first needs a reset and a setup.
-
-While rst_n is low, the module stops: it starts no SPI transfer and keeps
-rfid_sda high, so the reader stays off the SPI bus. Hold it in reset while the
-nRF module uses the bus. tag_data and tag_uid keep the last reading, also while
-rst_n is low.
-
-The module sends and receives its bytes through your SPI module from Task 2A,
-set up with CPOL = 0, CPHA = 0, LSB_FIRST = 0, SPI_WORD_LENGTH = 8 and
-HALF_PERIOD = 25 (a 1 MHz SCLK). For each byte, the module:
-  1. puts the byte on spi_tx_data and pulses spi_start high for one clock
-  2. waits for spi_busy to go high, and then low again
-  3. reads the byte that came back on spi_rx_data
-Each command to the reader is two bytes long, and the reader's chip select
-must stay low for both. So the module drives the chip select (rfid_sda) itself:
-don't use your SPI module's cs_out for the reader.
-
-Ports:
-  clk          (in )  1 bit    - 50 MHz clock
-  rst_n        (in )  1 bit    - Active-low reset: low = stopped and off the SPI bus
-  spi_start    (out)  1 bit    - To your SPI module's start
-  spi_tx_data  (out)  8 bits   - To your SPI module's tx_data
-  spi_rx_data  (in )  8 bits   - From your SPI module's rx_data
-  spi_busy     (in )  1 bit    - From your SPI module's busy
-  rfid_sda     (out)  1 bit    - The reader's chip select (pin RFID_SDA), low = selected
-  rfid_rst     (out)  1 bit    - The reader's reset (pin RFID_RST), low = reset
-  reader_ok    (out)  1 bit    - 1 = the reader answered over SPI
-  tag_present  (out)  1 bit    - 1 = the last look found a tag
-  tag_valid    (out)  1 bit    - High for one clock when tag_data and tag_uid hold a new reading
-  tag_data     (out)  128 bits - The 16 bytes read; byte 0 (the first byte of page 4) in [127:120]
-  tag_uid      (out)  56 bits  - The tag's serial number: 7 bytes, or a 4-byte one in [31:0]
-
-Based on rc522_rw.v of the Task 4B hardware test design.
+How to use it: rfid_reader_README.md, next to this file in the GitHub repository.
 */
 
 module rfid_reader (
@@ -63,7 +23,7 @@ module rfid_reader (
     output reg  [55:0]  tag_uid  = 56'd0
 );
 
-    // MFRC522 registers
+    // RC522 registers
     localparam [5:0] REG_COMMAND     = 6'h01, REG_COM_IRQ    = 6'h04, REG_ERROR       = 6'h06,
                      REG_STATUS2     = 6'h08, REG_FIFO_DATA  = 6'h09, REG_FIFO_LEVEL  = 6'h0A,
                      REG_CONTROL     = 6'h0C, REG_BIT_FRAMING = 6'h0D, REG_MODE       = 6'h11,
@@ -71,72 +31,67 @@ module rfid_reader (
                      REG_T_PRESCALER = 6'h2B, REG_T_RELOAD_H = 6'h2C, REG_T_RELOAD_L  = 6'h2D,
                      REG_VERSION     = 6'h37;
 
-    // MFRC522 commands
+    // RC522 commands
     localparam [7:0] CMD_IDLE = 8'h00, CMD_TRANSCEIVE = 8'h0C, CMD_MF_AUTHENT = 8'h0E,
                      CMD_SOFT_RESET = 8'h0F;
 
     localparam [31:0] RESET_LOW_CLKS = 32'd250_000;     //   5 ms
     localparam [31:0] RESET_WAIT     = 32'd2_500_000;   //  50 ms
-    localparam [31:0] POLL_GAP       = 32'd5_000_000;   // 100 ms between looks
-    localparam [31:0] RETRY_GAP      = 32'd10_000_000;  // 200 ms before a new setup try
-    localparam [31:0] CS_GAP         = 32'd50;          //   1 us chip select high between commands
-    localparam [15:0] IRQ_POLLS      = 16'd2000;        // the reader's own timeout is 15 ms
+    localparam [31:0] POLL_GAP       = 32'd5_000_000;   // 100 ms
+    localparam [31:0] RETRY_GAP      = 32'd10_000_000;  // 200 ms
+    localparam [31:0] CS_GAP         = 32'd50;          //   1 us
+    localparam [15:0] IRQ_POLLS      = 16'd2000;
 
     localparam [1:0] TR_OK = 2'd0, TR_TIMEOUT = 2'd1, TR_ERROR = 2'd2;
 
-    // ---------------------------------------------------------------- states
+    // states
     localparam [5:0]
         // setup
         M_RST_LOW  = 6'd0,  M_SOFT     = 6'd1,  M_SOFT_WAIT = 6'd2,
         M_I_TMODE  = 6'd3,  M_I_TPRE   = 6'd4,  M_I_TRL    = 6'd5,  M_I_TRH     = 6'd6,
         M_I_ASK    = 6'd7,  M_I_MODE   = 6'd8,  M_I_TXC_RD = 6'd9,  M_I_TXC_WR  = 6'd10,
         M_I_VER    = 6'd11, M_I_VER_CHK = 6'd12,
-        // one look
+        // one look for a tag
         M_POLL     = 6'd13, M_WUPA_CHK = 6'd14, M_AC       = 6'd15, M_AC_CHK    = 6'd16,
         M_SEL      = 6'd17, M_SEL_CHK  = 6'd18, M_AUTH     = 6'd19, M_AUTH_CHK  = 6'd20,
         M_AUTH_ST  = 6'd21, M_READ     = 6'd22, M_READ_CHK = 6'd23, M_HALT      = 6'd24,
         M_STOP     = 6'd25, M_WAIT     = 6'd26,
-        // transceive: send tx_buf to the tag, collect its answer in rx_buf
+        // send to the tag and receive its answer
         T_START    = 6'd30, T_IRQ      = 6'd31, T_FLUSH    = 6'd32, T_FRAME     = 6'd33,
         T_FIFO     = 6'd34, T_CRC_HI   = 6'd35, T_CMD      = 6'd36, T_SEND      = 6'd37,
         T_POLL     = 6'd38, T_CHECK    = 6'd39, T_ERR      = 6'd40, T_ERR_CHK   = 6'd41,
         T_LEVEL    = 6'd42, T_BITS     = 6'd43, T_RX       = 6'd44, T_RX_STORE  = 6'd45,
-        // one register access (two SPI bytes), and a delay
+        // one register access, and a delay
         R_ADDR     = 6'd50, R_WAIT_ADDR = 6'd51, R_DATA    = 6'd52, R_WAIT_DATA = 6'd53,
         S_DELAY    = 6'd54;
 
     reg [5:0]  state, reg_ret, tr_ret, dly_ret;
     reg [31:0] dly;
 
-    // register access
     reg        op_rd;
     reg [5:0]  op_addr;
     reg [7:0]  op_data;
     reg [7:0]  rdata;
 
-    // one SPI byte: it has finished when spi_busy has gone high and then low,
-    // or if spi_busy has not gone high within 255 clocks of spi_start
     reg        seen_busy;
     reg [7:0]  rise_wait;
     wire       byte_done = !spi_start && (seen_busy ? !spi_busy : (rise_wait == 8'hFF));
 
-    // transceive
     reg [7:0]  tx_buf [0:11];
     reg [4:0]  tx_len;
-    reg [2:0]  tx_bits;             // valid bits of the last byte (7 for WUPA, else 0 = all 8)
-    reg        tx_crc;              // append CRC_A
-    reg        tx_auth;             // MFAuthent instead of Transceive
+    reg [2:0]  tx_bits;
+    reg        tx_crc;
+    reg        tx_auth;
     reg [7:0]  rx_buf [0:15];
-    reg [7:0]  rx_len;              // FIFO level after the answer
+    reg [7:0]  rx_len;
     reg [1:0]  tr_res;
     reg [4:0]  idx;
     reg [15:0] crc;
     reg [15:0] polls;
 
-    // tag
-    reg        cascade;             // 1 = second cascade level (7-byte UID)
+    reg        cascade;
     reg [7:0]  u0, u1, u2, u3, bcc;
-    reg [23:0] cl1;                 // UID bytes 0..2 of a 7-byte UID
+    reg [23:0] cl1;
 
     wire [55:0] uid_now = cascade ? {cl1, u0, u1, u2, u3} : {24'd0, u0, u1, u2, u3};
     wire [7:0]  sel_cmd = cascade ? 8'h95 : 8'h93;
@@ -171,7 +126,6 @@ module rfid_reader (
         end
     endtask
 
-    // start a transceive of tx_len bytes (tx_buf filled by the caller)
     task transceive(input [4:0] n, input [2:0] bits, input with_crc, input [5:0] next);
         begin
             tx_len <= n; tx_bits <= bits; tx_crc <= with_crc; tx_auth <= 1'b0;
@@ -213,7 +167,6 @@ module rfid_reader (
             reader_ok   <= 1'b0;
             tag_present <= 1'b0;
             tag_valid   <= 1'b0;
-            // tag_data and tag_uid keep the last reading
         end else begin
             spi_start <= 1'b0;
             tag_valid <= 1'b0;
@@ -228,8 +181,8 @@ module rfid_reader (
 
             case (state)
 
-            // ============================================================ setup
-            M_RST_LOW: begin                        // RST low for 5 ms (dly set at reset)
+            // setup
+            M_RST_LOW: begin
                 rfid_rst <= 1'b0;
                 if (dly != 32'd0) dly <= dly - 1'b1;
                 else begin
@@ -240,14 +193,14 @@ module rfid_reader (
 
             M_SOFT:      reg_wr(REG_COMMAND, CMD_SOFT_RESET, M_SOFT_WAIT);
             M_SOFT_WAIT: wait_clks(RESET_WAIT, M_I_TMODE);
-            M_I_TMODE:   reg_wr(REG_T_MODE,      8'h8D, M_I_TPRE);    // timer starts after each send
-            M_I_TPRE:    reg_wr(REG_T_PRESCALER, 8'h3E, M_I_TRL);     // 0.5 ms per timer step
-            M_I_TRL:     reg_wr(REG_T_RELOAD_L,  8'h1E, M_I_TRH);     // 30 steps = 15 ms timeout
+            M_I_TMODE:   reg_wr(REG_T_MODE,      8'h8D, M_I_TPRE);
+            M_I_TPRE:    reg_wr(REG_T_PRESCALER, 8'h3E, M_I_TRL);
+            M_I_TRL:     reg_wr(REG_T_RELOAD_L,  8'h1E, M_I_TRH);
             M_I_TRH:     reg_wr(REG_T_RELOAD_H,  8'h00, M_I_ASK);
-            M_I_ASK:     reg_wr(REG_TX_ASK,      8'h40, M_I_MODE);    // 100 % ASK
-            M_I_MODE:    reg_wr(REG_MODE,        8'h3D, M_I_TXC_RD);  // CRC preset 6363
+            M_I_ASK:     reg_wr(REG_TX_ASK,      8'h40, M_I_MODE);
+            M_I_MODE:    reg_wr(REG_MODE,        8'h3D, M_I_TXC_RD);
             M_I_TXC_RD:  reg_rd(REG_TX_CONTROL, M_I_TXC_WR);
-            M_I_TXC_WR:  reg_wr(REG_TX_CONTROL, rdata | 8'h03, M_I_VER); // antenna on
+            M_I_TXC_WR:  reg_wr(REG_TX_CONTROL, rdata | 8'h03, M_I_VER);
             M_I_VER:     reg_rd(REG_VERSION, M_I_VER_CHK);
 
             M_I_VER_CHK: begin
@@ -260,8 +213,7 @@ module rfid_reader (
                 end
             end
 
-            // ========================================================= one look
-            // WUPA wakes a tag that is idle or halted; it answers with 2 bytes (ATQA)
+            // one look for a tag: wake the tag
             M_POLL: begin
                 cascade   <= 1'b0;
                 tx_buf[0] <= 8'h52;
@@ -277,7 +229,7 @@ module rfid_reader (
                 end
             end
 
-            // anticollision: the tag sends 4 UID bytes + BCC
+            // read its serial number
             M_AC: begin
                 tx_buf[0] <= sel_cmd;
                 tx_buf[1] <= 8'h20;
@@ -295,7 +247,7 @@ module rfid_reader (
                 end
             end
 
-            // SELECT: the tag answers with SAK
+            // select it
             M_SEL: begin
                 tx_buf[0] <= sel_cmd; tx_buf[1] <= 8'h70;
                 tx_buf[2] <= u0; tx_buf[3] <= u1; tx_buf[4] <= u2; tx_buf[5] <= u3;
@@ -306,25 +258,24 @@ module rfid_reader (
             M_SEL_CHK: begin
                 if (tr_res == TR_OK && rx_len >= 8'd1) begin
                     if (rx_buf[0][2]) begin
-                        // UID not complete: 7-byte UID, do cascade level 2
                         if (!cascade) begin
-                            cl1     <= {u1, u2, u3};        // u0 is the cascade tag 0x88
+                            cl1     <= {u1, u2, u3};
                             cascade <= 1'b1;
                             state   <= M_AC;
                         end else begin
-                            state   <= M_HALT;              // 10-byte UIDs are not supported
+                            state   <= M_HALT;
                         end
                     end else begin
                         tag_present <= 1'b1;
                         tag_uid     <= uid_now;
-                        state       <= rx_buf[0][3] ? M_AUTH : M_READ;   // SAK bit 3: MIFARE Classic
+                        state       <= rx_buf[0][3] ? M_AUTH : M_READ;
                     end
                 end else begin
                     state <= M_HALT;
                 end
             end
 
-            // MIFARE Classic: unlock sector 1 (block 4) with key A = FF..FF
+            // MIFARE Classic only: unlock block 4
             M_AUTH: begin
                 tx_buf[0] <= 8'h60; tx_buf[1] <= 8'h04;
                 for (i = 2; i < 8; i = i + 1) tx_buf[i] <= 8'hFF;
@@ -340,11 +291,11 @@ module rfid_reader (
             end
 
             M_AUTH_ST: begin
-                if (rdata[3]) state <= M_READ;              // MFCrypto1On
+                if (rdata[3]) state <= M_READ;
                 else          state <= M_HALT;
             end
 
-            // READ 4: 16 bytes (NTAG pages 4..7, or MIFARE Classic block 4)
+            // read 16 bytes
             M_READ: begin
                 tx_buf[0] <= 8'h30; tx_buf[1] <= 8'h04;
                 transceive(5'd2, 3'd0, 1'b1, M_READ_CHK);
@@ -361,18 +312,18 @@ module rfid_reader (
                 state <= M_HALT;
             end
 
-            // HLTA: the tag sleeps until the next WUPA (no answer expected)
+            // let the tag sleep until the next look
             M_HALT: begin
                 tx_buf[0] <= 8'h50; tx_buf[1] <= 8'h00;
                 transceive(5'd2, 3'd0, 1'b1, M_STOP);
             end
 
-            M_STOP: reg_wr(REG_STATUS2, 8'h00, M_WAIT);    // MIFARE crypto off
+            M_STOP: reg_wr(REG_STATUS2, 8'h00, M_WAIT);
             M_WAIT: wait_clks(POLL_GAP, M_POLL);
 
-            // ======================================================= transceive
+            // send to the tag and receive its answer
             T_START: reg_wr(REG_COMMAND, CMD_IDLE, T_IRQ);
-            T_IRQ:   reg_wr(REG_COM_IRQ, 8'h7F, T_FLUSH);           // clear all IRQ bits
+            T_IRQ:   reg_wr(REG_COM_IRQ, 8'h7F, T_FLUSH);
 
             T_FLUSH: begin
                 crc <= 16'h6363;
@@ -402,13 +353,13 @@ module rfid_reader (
                 else         reg_wr(REG_COMMAND, CMD_TRANSCEIVE, T_SEND);
             end
 
-            T_SEND: reg_wr(REG_BIT_FRAMING, {1'b1, 4'd0, tx_bits}, T_POLL);  // StartSend
+            T_SEND: reg_wr(REG_BIT_FRAMING, {1'b1, 4'd0, tx_bits}, T_POLL);
             T_POLL: reg_rd(REG_COM_IRQ, T_CHECK);
 
             T_CHECK: begin
-                if ((rdata & (tx_auth ? 8'h10 : 8'h30)) != 8'h00) begin  // IdleIRq / RxIRq
+                if ((rdata & (tx_auth ? 8'h10 : 8'h30)) != 8'h00) begin
                     reg_wr(REG_BIT_FRAMING, {5'd0, tx_bits}, T_ERR);
-                end else if (rdata[0] || polls == 16'd0) begin           // TimerIRq: no answer
+                end else if (rdata[0] || polls == 16'd0) begin
                     tr_res <= TR_TIMEOUT;
                     rx_len <= 8'd0;
                     state  <= tr_ret;
@@ -421,7 +372,7 @@ module rfid_reader (
             T_ERR: reg_rd(REG_ERROR, T_ERR_CHK);
 
             T_ERR_CHK: begin
-                if ((rdata & 8'h13) != 8'h00) begin     // buffer overflow, parity, protocol
+                if ((rdata & 8'h13) != 8'h00) begin
                     tr_res <= TR_ERROR;
                     rx_len <= 8'd0;
                     state  <= tr_ret;
@@ -453,10 +404,9 @@ module rfid_reader (
                 state <= T_RX;
             end
 
-            // ================================================== register access
-            // byte 1: {read, address, 0}; byte 2: the data (0x00 for a read)
+            // one register access: two SPI bytes
             R_ADDR: begin
-                rfid_sda    <= 1'b0;                        // select the reader
+                rfid_sda    <= 1'b0;
                 spi_tx_data <= {op_rd, op_addr, 1'b0};
                 spi_start   <= 1'b1;
                 state       <= R_WAIT_ADDR;
@@ -473,7 +423,7 @@ module rfid_reader (
             R_WAIT_DATA: begin
                 if (byte_done) begin
                     rdata    <= spi_rx_data;
-                    rfid_sda <= 1'b1;                       // end of the command
+                    rfid_sda <= 1'b1;
                     wait_clks(CS_GAP, reg_ret);
                 end
             end
