@@ -17,9 +17,41 @@ What your design must do is in the Task 5C instructions in the Logic Quest theme
 | `din` | output | 1 | To the ADC's address input |
 | `ch0_value` to `ch7_value` | output | 12 each | The last reading of each channel, 0 to 4095 |
 
-The ADC also needs the clock itself, so connect `adc_sck` to the ADC's clock pin too. Find the FPGA
-pin numbers of the four ADC signals in the DE0-Nano datasheet (user manual), and assign them in
-Quartus.
+The ADC also needs the clock itself, so connect `adc_sck` to the ADC's clock pin too.
+
+## Pin connections
+
+**FPGA to ADC.** The ADC is already wired to the FPGA on the board, so you don't connect any wires
+here. Only assign these pins in Quartus, with the I/O standard 3.3-V LVTTL:
+
+| Signal | Port of this module | Direction (FPGA) | FPGA pin |
+|---|---|---|:---:|
+| `CLOCK_50` | none, use it to make `adc_sck` | input | PIN_R8 |
+| `ADC_SCLK` | `adc_sck` | output | PIN_B14 |
+| `ADC_CS_N` | `adc_cs_n` | output | PIN_A10 |
+| `ADC_SADDR` | `din` | output | PIN_B10 |
+| `ADC_SDAT` | `dout` | input | PIN_A9 |
+
+**Line sensors to ADC.** Connect the sensors with wires to the 2x13 header (JP3) of the DE0-Nano.
+These pins go straight to the ADC, so you don't assign them in Quartus:
+
+| Header pin | Name in the manual | Connect to | Value |
+|:---:|---|---|---|
+| 24 | Analog_In0 | Output of the sensor for channel 0 | `ch0_value` |
+| 25 | Analog_In1 | Output of the sensor for channel 1 | `ch1_value` |
+| 22 | Analog_In2 | Output of the sensor for channel 2 | `ch2_value` |
+| 21 | Analog_In3 | Output of the sensor for channel 3 | `ch3_value` |
+| 23 | Analog_In4 | Output of the sensor for channel 4 | `ch4_value` |
+| 26 | GND | Ground of the sensors | |
+| 1 | VCC3P3 | 3.3 V supply, if your sensors run on 3.3 V | |
+
+- The channels are not in order on the header, so check each pin number before you connect it.
+- A sensor output must never go above 3.3 V, or it can damage the board.
+- Always connect the ground of the sensors to pin 26, even if they have their own supply. Without a
+  common ground, the readings are wrong.
+
+Figures 3-10 and 3-12 in the DE0-Nano user manual (pages 21 and 22) show the header and where its
+pin 1 is.
 
 ## How to use it
 
